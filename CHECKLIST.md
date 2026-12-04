@@ -44,6 +44,21 @@ Front-end render checks: `cd web && npm run smoke` → **151/151 passing**
       `aws-1-eu-west-1.pooler.supabase.com:5432` (IPv4, as required from a
       runner), dedup 0, committed; gate C **5/5** in CI
 
+### C+ · Per-interval splits — `activity_intervals` (2026-12-04)
+- [x] Field names confirmed on a live `/activity/{id}/intervals` payload (i217812826)
+- [x] Migration `20261204095118_activity_intervals.sql` applied; RLS read policy; coach role granted SELECT
+- [x] Sync replaces each activity's rows from the same fetch as the jsonb (kept in parallel for the front-end)
+- [x] Backfill (`--intervals-backfill`): **70 activities, 70 requests, 363 rows, 0 skipped, 0 × 429**
+- [x] **Gate:** 70/70 covered; row counts match the jsonb on every activity
+- [x] **Gate:** interval elapsed sums to activity elapsed — worst Δ**1s** across 70. Moving time
+      is *not* reconciled: intervals.icu's per-interval moving_time disagrees with its own
+      activity total on 14/70 (walks, stop-start rides, 3 Zwift rides) — source data, not a bug
+- [x] **Gate:** idempotent — backfill re-run selects 0; two 7-day syncs leave 363 rows /
+      checksum `fbf35c7d…` unchanged
+- [x] **Gate:** spot-check 3 Dec Zwift (i217812826) — 3 WORK rows, 203/205/214 W, group `488s@207w95rpm`
+- [x] **Gate:** coach role SELECTs 363 rows; INSERT and DELETE on `activity_intervals` refused (42501)
+- [ ] Commit + push so the scheduled Action populates the table (until then CI writes jsonb only)
+
 ## D · Front-end  *(`/web`)*
 - [x] Design imported via `claude-design` MCP — project `4a37c4d9…`
       ("Mobile app layout exploration"), files `Freischwimmer.dc.html` + `support.js`,

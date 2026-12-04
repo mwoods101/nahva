@@ -4,6 +4,7 @@
     pipeline/.venv/bin/python pipeline/intervals_sync.py --days 30 --dry-run
     pipeline/.venv/bin/python pipeline/intervals_sync.py --days 30
     pipeline/.venv/bin/python pipeline/intervals_sync.py --backfill
+    pipeline/.venv/bin/python pipeline/intervals_sync.py --intervals-backfill --dry-run
 
 FIELD NAMES ARE CONFIRMED AGAINST THE LIVE API, NOT THE DOCS.
 intervals.icu publishes no reachable OpenAPI spec (api-docs.html is a Swagger
@@ -30,6 +31,7 @@ import argparse
 import datetime as dt
 import json
 import sys
+import time
 from pathlib import Path
 
 import requests
@@ -70,14 +72,27 @@ BATCH = 200
 MAX_DELETIONS = 10
 
 
+# Per-activity /intervals calls are spaced by this much, and a 429 is retried
+# with backoff (honouring Retry-After) rather than failing the run.
+REQUEST_GAP_S = 1.0
+MAX_RETRIES = 5
+
+
 def api_get(path: str, params: dict | None = None) -> object:
     key, athlete = env("INTERVALS_API_KEY"), env("INTERVALS_ATHLETE_ID")
-    resp = requests.get(
-        f"{BASE}{path.format(athlete=athlete)}",
-        params=params or {},
-        auth=("API_KEY", key),  # username is the literal string API_KEY
-        timeout=120,
-    )
+    for attempt in range(MAX_RETRIES + 1):
+        resp = requests.get(
+            f"{BASE}{path.format(athlete=athlete)}",
+            params=params or {},
+            auth=("API_KEY", key),  # username is the literal string API_KEY
+            timeout=120,
+        )
+        if resp.status_code != 429 or attempt == MAX_RETRIES:
+            break
+        retry_after = resp.headers.get("Retry-After", "")
+        wait = float(retry_after) if retry_after.isdigit() else 2.0 ** (attempt + 1)
+        print(f"  429 on {path} — waiting {wait:.0f}s (retry {attempt + 1}/{MAX_RETRIES})")
+        time.sleep(wait)
     resp.raise_for_status()
     return resp.json()
 
@@ -119,6 +134,80 @@ def normalise_intervals(raw: list[dict]) -> list[dict]:
             "zone": iv.get("zone"),
         })
     return out
+
+
+# ───────────────────── activity_intervals (one row each) ─────────────────────
+#
+# The queryable copy of the same fetch. Field names confirmed against a live
+# payload (i217812826). Each activity's rows are REPLACED, not upserted, so an
+# interval deleted or re-split in intervals.icu doesn't leave a stale row behind.
+
+IV_FIELDS = [
+    "activity_id", "n", "type", "label", "group_id", "start_s", "duration_s",
+    "elapsed_s", "distance_m", "avg_power", "max_power", "np_power", "avg_hr",
+    "max_hr", "avg_cadence", "pace_s_per_km", "intensity", "zone",
+    "whole_activity", "raw",
+]
+
+# A segment covering this share of the activity is "the whole ride", not an
+# effort: intervals.icu returns one when it detects nothing on a steady session.
+WHOLE_ACTIVITY_SHARE = 0.9
+
+
+def interval_rows(activity_id: str, activity_elapsed: int | None,
+                  raw: list[dict]) -> list[dict]:
+    rows = []
+    for n, iv in enumerate(raw, start=1):
+        speed = iv.get("average_speed")  # m/s
+        intensity = iv.get("intensity")  # percentage
+        elapsed = iv.get("elapsed_time")
+        whole = len(raw) == 1 or bool(
+            activity_elapsed and elapsed
+            and elapsed >= WHOLE_ACTIVITY_SHARE * activity_elapsed
+        )
+        rows.append({
+            "activity_id": activity_id,
+            "n": n,
+            "type": iv.get("type"),
+            "label": iv.get("label"),
+            "group_id": iv.get("group_id"),
+            "start_s": iv.get("start_time"),
+            "duration_s": iv.get("moving_time"),
+            "elapsed_s": elapsed,
+            "distance_m": iv.get("distance"),
+            "avg_power": iv.get("average_watts"),
+            "max_power": iv.get("max_watts"),
+            "np_power": iv.get("weighted_average_watts"),
+            "avg_hr": iv.get("average_heartrate"),
+            "max_hr": iv.get("max_heartrate"),
+            "avg_cadence": iv.get("average_cadence"),
+            "pace_s_per_km": (1000.0 / speed) if speed else None,
+            "intensity": (intensity / 100.0) if intensity is not None else None,
+            "zone": iv.get("zone"),
+            "whole_activity": whole,
+            "raw": json.dumps(iv),
+        })
+    return rows
+
+
+def replace_intervals(conn, activity_id: str, rows: list[dict]) -> None:
+    """Delete then insert one activity's intervals. Caller owns the transaction."""
+    conn.run("delete from public.activity_intervals where activity_id = :a",
+             a=activity_id)
+    if not rows:
+        return
+    values, params = [], {}
+    for i, rec in enumerate(rows):
+        ph = []
+        for f in IV_FIELDS:
+            k = f"{f}_{i}"
+            params[k] = rec[f]
+            ph.append(f":{k}::jsonb" if f == "raw" else f":{k}")
+        values.append("(" + ", ".join(ph) + ")")
+    conn.run(f"""
+        insert into public.activity_intervals ({", ".join(IV_FIELDS)})
+        values {", ".join(values)}
+    """, **params)
 
 
 # ───────────────────────────── activities ─────────────────────────────
@@ -323,6 +412,80 @@ def run_dedup(conn, max_deletions: int, apply: bool) -> int:
     return len(ids)
 
 
+# ───────────────────────── intervals fetch + backfill ─────────────────────────
+
+def fetch_intervals(icu_id: str) -> list[dict] | None:
+    """One rate-spaced GET /activity/{id}/intervals. None on failure or empty."""
+    time.sleep(REQUEST_GAP_S)
+    try:
+        d = api_get(f"/activity/{icu_id}/intervals")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  warn: intervals for {icu_id}: {exc}")
+        return None
+    if isinstance(d, dict) and d.get("icu_intervals"):
+        return d["icu_intervals"]
+    return None
+
+
+# Scope is decided from the DB, with zero API calls: intervals.icu activities
+# (Strava rows have no intervals.icu id), not gym, that intervals.icu has
+# already returned a structure for, and that have no activity_intervals rows yet.
+# The last condition makes the backfill resumable — re-run it after a crash.
+BACKFILL_SCOPE = """
+    select a.id, (a.raw->>'elapsed_time')::int, a.date::date::text, a.name
+    from public.activities a
+    where a.source = 'intervals'
+      and a.sport <> 'gym'
+      and a.intervals is not null
+      and not exists (select 1 from public.activity_intervals i
+                      where i.activity_id = a.id)
+    order by a.date
+"""
+
+
+def intervals_backfill(limit: int | None, dry_run: bool) -> int:
+    conn = connect()
+    try:
+        todo = conn.run(BACKFILL_SCOPE)
+        if limit is not None:
+            todo = todo[:limit]
+        print(f"backfill scope: {len(todo)} activities -> {len(todo)} API requests "
+              f"(~{len(todo) * REQUEST_GAP_S:.0f}s at {REQUEST_GAP_S:.0f}s spacing)")
+        for aid, _, day, name in todo:
+            print(f"  {day}  {aid:<22} {name}")
+        if dry_run:
+            print("\n--dry-run: no API calls made, nothing written")
+            return 0
+
+        done = failed = n_rows = 0
+        for aid, elapsed, day, _ in todo:
+            raw_ivs = fetch_intervals(aid.removeprefix("intervals:"))
+            if not raw_ivs:
+                failed += 1
+                continue
+            rows = interval_rows(aid, elapsed, raw_ivs)
+            # Commit per activity: a crash loses at most one, and re-running
+            # picks up where it stopped. jsonb is rewritten from the same fetch.
+            conn.run("begin")
+            try:
+                replace_intervals(conn, aid, rows)
+                conn.run("update public.activities set intervals = :s::jsonb "
+                         "where id = :a",
+                         s=json.dumps(normalise_intervals(raw_ivs)), a=aid)
+                conn.run("commit")
+            except Exception:
+                conn.run("rollback")
+                raise
+            done += 1
+            n_rows += len(rows)
+            print(f"  {day} {aid}: {len(rows)} intervals")
+        print(f"\nbackfill: {done} activities, {n_rows} intervals written, "
+              f"{failed} skipped (fetch failed or empty)")
+        return 1 if failed else 0
+    finally:
+        conn.close()
+
+
 # ───────────────────────────── main ─────────────────────────────
 
 def main() -> int:
@@ -338,7 +501,14 @@ def main() -> int:
                     help="Skip per-activity interval structure (1 request each).")
     ap.add_argument("--no-dedup", action="store_true")
     ap.add_argument("--max-deletions", type=int, default=MAX_DELETIONS)
+    ap.add_argument("--intervals-backfill", action="store_true",
+                    help="Fill activity_intervals for activities already in the DB "
+                         "that have none. Rate-limited, resumable; honours --dry-run.")
+    ap.add_argument("--limit", type=int, help="Cap activities per --intervals-backfill run.")
     args = ap.parse_args()
+
+    if args.intervals_backfill:
+        return intervals_backfill(args.limit, args.dry_run)
 
     newest = dt.date.fromisoformat(args.newest) if args.newest else dt.date.today()
     if args.backfill:
@@ -356,17 +526,18 @@ def main() -> int:
     print(f"fetched {len(acts)} activities, {len(well)} wellness rows")
 
     structures: dict[str, list] = {}
+    iv_rows: dict[str, list[dict]] = {}  # keyed by our prefixed activity id
     if not args.no_intervals:
         for a in acts:
             if SPORT_MAP.get(a.get("type")) == "gym":
                 continue  # no interval structure worth storing for weights
-            try:
-                d = api_get(f"/activity/{a['id']}/intervals")
-                if isinstance(d, dict) and d.get("icu_intervals"):
-                    structures[a["id"]] = normalise_intervals(d["icu_intervals"])
-            except Exception as exc:  # noqa: BLE001
-                print(f"  warn: intervals for {a['id']}: {exc}")
-        print(f"fetched interval structure for {len(structures)} activities")
+            raw_ivs = fetch_intervals(a["id"])
+            if raw_ivs:
+                structures[a["id"]] = normalise_intervals(raw_ivs)
+                iv_rows[f"intervals:{a['id']}"] = interval_rows(
+                    f"intervals:{a['id']}", a.get("elapsed_time"), raw_ivs)
+        print(f"fetched interval structure for {len(structures)} activities "
+              f"({sum(len(r) for r in iv_rows.values())} intervals)")
 
     act_rows = [map_activity(a, structures.get(a["id"])) for a in acts]
     well_rows = [map_wellness(w) for w in well]
@@ -405,6 +576,10 @@ def main() -> int:
         for start in range(0, len(well_rows), BATCH):
             upsert_wellness(conn, well_rows[start:start + BATCH])
         print(f"upserted {len(act_rows)} activities, {len(well_rows)} wellness rows")
+        # After the activities upsert: the foreign key needs the parent row.
+        for activity_id, rows in iv_rows.items():
+            replace_intervals(conn, activity_id, rows)
+        print(f"replaced activity_intervals for {len(iv_rows)} activities")
 
         if not args.no_dedup:
             run_dedup(conn, args.max_deletions, apply=True)

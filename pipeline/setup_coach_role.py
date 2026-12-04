@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from db import ConfigError, connect, describe_target, env  # noqa: E402
 
 ROLE = "nahva_coach"
-TABLES = ("activities", "wellness")
+TABLES = ("activities", "wellness", "activity_intervals")
 
 
 def assert_no_elevated_attributes(conn) -> None:
@@ -105,7 +105,7 @@ def apply_role(conn, password: str) -> None:
         )
 
     # Future tables must not be readable by default; this role is deliberately
-    # scoped to the two tables above and must be re-granted on purpose.
+    # scoped to the tables above and must be re-granted on purpose.
     conn.run(
         f"alter default privileges in schema public revoke all on tables from {ROLE}"
     )

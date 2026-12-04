@@ -133,6 +133,55 @@ def gate_c(c) -> None:
     check("C", "strava seed not over-pruned by dedup", strava >= 4680,
           f"{strava} strava rows remain of 4690 imported")
 
+    gate_c_intervals(c)
+
+
+# Intervals PARTITION the activity's elapsed time: on the first backfill (70
+# activities) sum(elapsed) matched the activity to within 1s on every one.
+# Moving time does NOT reconcile and isn't checked: intervals.icu's per-interval
+# moving_time disagrees with its own activity-level moving time on walks,
+# stop-start rides and some Zwift rides (up to +30%), e.g. a single whole-ride
+# Zwift interval reports moving = elapsed = 3533s against an activity moving
+# time of 3051s. That is the source's data, not a mapping bug.
+IV_DURATION_TOLERANCE = "greatest(10, 0.01 * a.elapsed_s)"
+
+
+def gate_c_intervals(c) -> None:
+    """activity_intervals: coverage, agreement with the jsonb, duration sums."""
+    expected = c.run("""
+        select count(*) from activities
+        where source='intervals' and sport <> 'gym' and intervals is not null
+    """)[0][0]
+    covered, rows = c.run("""
+        select count(distinct activity_id), count(*) from activity_intervals
+    """)[0]
+    check("C", "activity_intervals covers every activity with a structure",
+          covered == expected, f"{covered}/{expected} activities, {rows} interval rows")
+
+    # Same fetch writes both, so the counts must match exactly.
+    mismatched = c.run("""
+        select count(*) from activities a
+        where a.intervals is not null and a.sport <> 'gym'
+          and jsonb_array_length(a.intervals)
+              <> (select count(*) from activity_intervals i where i.activity_id = a.id)
+    """)[0][0]
+    check("C", "interval row counts match the jsonb", mismatched == 0,
+          f"{mismatched} activities disagree")
+
+    worst = c.run(f"""
+        select a.id, a.elapsed_s, sum(i.elapsed_s) s,
+               abs(sum(i.elapsed_s) - a.elapsed_s) d,
+               abs(sum(i.elapsed_s) - a.elapsed_s) > {IV_DURATION_TOLERANCE} bad
+        from activities a join activity_intervals i on i.activity_id = a.id
+        group by a.id, a.elapsed_s order by d desc
+    """)
+    bad = [r for r in worst if r[4]]
+    top = worst[0] if worst else None
+    check("C", "interval elapsed times sum to the activity's elapsed time",
+          bool(worst) and not bad,
+          (f"{len(bad)}/{len(worst)} outside max(10s, 1%); worst {top[0]} "
+           f"{top[2]}s vs {top[1]}s (Δ{top[3]}s)") if top else "no rows")
+
 
 # ──────────────── Gate JOIN — front-end reads live data ────────────────
 def gate_join(c) -> None:
@@ -234,7 +283,7 @@ def gate_coach(_c) -> None:
         who = conn.run("select current_user")[0][0]
         check("COACH", "connects as the coaching role", "nahva_coach" in str(who), str(who))
 
-        for table in ("activities", "wellness"):
+        for table in ("activities", "wellness", "activity_intervals"):
             try:
                 n = conn.run(f"select count(*) from public.{table}")[0][0]
                 check("COACH", f"can SELECT {table}", n is not None and n > 0, f"{n} rows")
@@ -248,6 +297,10 @@ def gate_coach(_c) -> None:
             ("UPDATE", "update public.activities set name = 'probe' where true"),
             ("DELETE", "delete from public.activities where true"),
             ("INSERT wellness", "insert into public.wellness (date) values ('2020-01-01')"),
+            ("INSERT activity_intervals",
+             "insert into public.activity_intervals (activity_id, n, whole_activity) "
+             "select id, 999, false from public.activities limit 1"),
+            ("DELETE activity_intervals", "delete from public.activity_intervals where true"),
             ("DDL", "create table public.coach_probe (x int)"),
         ]
         for label, sql in writes:
