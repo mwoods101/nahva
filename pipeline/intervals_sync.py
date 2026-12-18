@@ -522,7 +522,7 @@ def main() -> int:
     print(f"window: {oldest} -> {newest}")
 
     acts = api_get("/athlete/{athlete}/activities", window)
-        stubs = [a for a in acts if a.get("_note") or not a.get("start_date")]
+    stubs = [a for a in acts if a.get("_note") or not a.get("start_date")]
     acts = [a for a in acts if a not in stubs]
     if stubs:
         print(f"::warning::skipped {len(stubs)} Strava-only stub activities: "
